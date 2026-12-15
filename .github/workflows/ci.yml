@@ -29,6 +29,9 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
+          build-args: |
+            ARM01_BUILD=${{ github.run_number }}
+            ARM01_COMMIT=${{ github.sha }}
           load: true
           tags: arm01-transcriptor:test
           cache-from: type=gha
@@ -63,6 +66,9 @@ jobs:
         if: github.event_name == 'push'
         with:
           context: .
+          build-args: |
+            ARM01_BUILD=${{ github.run_number }}
+            ARM01_COMMIT=${{ github.sha }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

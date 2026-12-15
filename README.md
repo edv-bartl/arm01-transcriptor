@@ -32,15 +32,16 @@ GET    /setup         token page (Turnstile)        GET /  /terms  /privacy  /im
 One line per security-relevant event on stdout (`--no-audit-log` turns it off), for spotting and tracing abuse only:
 
 ```
+ts=2026-12-15T17:21:55Z ev=request ip=203.0.113.9 method=POST path=/jobs status=401
 ts=2026-12-15T17:21:55Z ev=auth_failed ip=203.0.113.9 where=upload
 ts=2026-12-15T17:21:55Z ev=job_accepted ip=203.0.113.9 tid=kay2gsBnqV46ugJ8 seconds=8.2
 ts=2026-12-15T17:21:59Z ev=pickup ip=203.0.113.9 tid=kay2gsBnqV46ugJ8 state=done
 ```
 
-Events: `register_ok`, `register_denied`, `auth_failed`, `rate_limited`, `rejected`, `job_accepted`, `job_repeat`,
+Every URL call gets an `ev=request` line (method, path without query string, job ids shown as `:id`, status code;
+`/health` probes at most once a minute per address). Other events: `register_ok`, `register_denied`, `auth_failed`, `rate_limited`, `rejected`, `job_accepted`, `job_repeat`,
 `job_finished`, `pickup`, `job_deleted`, `unknown_job`, `transcribed`. Repeated denials from one address are summarised
-to one line per minute (`suppressed=N`). Never logged: audio, text, the token, recording or job ids, or any header or
-path the client chose. `tid` is the random token id, the value for `--revoked-file`. Set `ARM01_SITE_LOG_RETENTION`
+to one line per minute (`suppressed=N`). Never logged: audio, text, the token, recording or job ids, headers or query strings. `tid` is the random token id, the value for `--revoked-file`. Set `ARM01_SITE_LOG_RETENTION`
 (shown in the privacy policy) to the retention of your log collection.
 
 ## Run locally

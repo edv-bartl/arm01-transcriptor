@@ -132,10 +132,25 @@ usage = defaultdict(lambda: {"day": 0, "seconds": 0.0, "stamps": []})
 # ---------------------------------------------------------------- audit log --
 # Security log, stdout only: WHAT happened and from WHICH address, nothing else. Purpose: spotting abuse (token guessing,
 # floods, probing) and tracing it to a token id so that it can be revoked. Never logged: recording or text content,
-# the token itself, recording/job ids, request headers or paths a client chose. Every value is a fixed word or a number
-# or a validated IP / token id, so a client cannot inject anything into a line.
+# the token itself, recording/job ids or request headers. URL paths are logged (query string cut, job ids masked, length
+# capped) and every value is cleaned, so a client cannot inject anything into a line.
 _audit_seen = {}                         # (event, ip) -> [last time, suppressed count]
+VERSION = "0.1.0"
+# Set by the image build (CI run number and commit); "dev" when run from a checkout.
+BUILD = re.sub(r"[^A-Za-z0-9._-]", "", os.environ.get("ARM01_BUILD", "dev"))[:12] or "dev"
+COMMIT = re.sub(r"[^A-Za-z0-9]", "", os.environ.get("ARM01_COMMIT", ""))[:7]
+VERSION_TEXT = f"v{VERSION} build {BUILD}" + (f" ({COMMIT})" if COMMIT else "")
 _SAFE = re.compile(r"[^A-Za-z0-9._:-]")
+_SAFE_PATH = re.compile(r"[^A-Za-z0-9._:/-]")      # a logged URL path may also contain slashes
+
+
+def log_path(raw: str) -> str:
+    """The path of a request for the log: no query string, no job id (the id is the handle to somebody's text),
+    capped in length. What a client sent is cleaned by audit()."""
+    path = raw.split("?", 1)[0].split("#", 1)[0]
+    if re.match(r"^/jobs/[^/]+$", path):
+        path = "/jobs/:id"
+    return path[:80]
 
 
 def audit(event: str, ip: str = "", tid: str = "", throttle: bool = False, **fields):
@@ -159,7 +174,7 @@ def audit(event: str, ip: str = "", tid: str = "", throttle: bool = False, **fie
         parts.append("ip=" + _SAFE.sub("_", ip))
     if tid:
         parts.append("tid=" + _SAFE.sub("_", tid))
-    parts += [k + "=" + _SAFE.sub("_", str(v)) for k, v in fields.items()]
+    parts += [k + "=" + (_SAFE_PATH if k == "path" else _SAFE).sub("_", str(v)) for k, v in fields.items()]
     if suppressed:
         parts.append(f"suppressed={suppressed}")
     print(" ".join(parts), flush=True)
@@ -379,7 +394,7 @@ nav{padding:1rem 0;border-bottom:1px solid #ddd;display:flex;flex-wrap:wrap;gap:
 .lead{font-size:1.2rem;color:#444}pre{background:#f4f4f4;padding:.8rem;overflow-x:auto;font-size:.8rem}
 h2{margin-top:2rem}footer{margin-top:3rem;color:#666;font-size:.85rem}</style></head><body>
 <nav>__NAV__</nav><main>__BODY__</main>
-<footer>arm01 – __FOOT__</footer></body></html>"""
+<footer>arm01 – __FOOT__<br><small>__VERSION__</small></footer></body></html>"""
 
 
 def site_vars() -> dict:
@@ -407,7 +422,7 @@ def render_site() -> dict:
         for k, x in vars_.items():
             body = body.replace("{{" + k + "}}", x)
         page = (PAGE.replace("__TITLE__", TITLES[name]).replace("__NAV__", nav)
-                .replace("__FOOT__", "independent project, not affiliated with Core Devices").replace("__BODY__", body))
+                .replace("__FOOT__", "independent project, not affiliated with Core Devices").replace("__VERSION__", html_escape(VERSION_TEXT)).replace("__BODY__", body))
         pages[path] = page.encode()
     return pages
 
@@ -688,8 +703,16 @@ SITE_PAGES = {}
 class H(BaseHTTPRequestHandler):
     server_version = "arm01"
 
-    def log_message(self, *a):          # never log requests (no tokens, no content)
+    def log_message(self, *a):          # the stdlib's own format would contain the raw request line
         pass
+
+    def log_request(self, code="-", size="-"):
+        """One audit line per URL call: method, path (no query string, job ids masked), status, IP."""
+        try:
+            audit("request", self.client_ip(), method=self.command or "-", path=log_path(self.path or ""),
+                  status=code, throttle=log_path(self.path or "") == "/health")   # probes: one line a minute
+        except Exception:
+            pass
 
     def html(self, code, body, csp=CSP_SITE, cache="public, max-age=300"):
         self.send_response(code)
@@ -719,7 +742,7 @@ class H(BaseHTTPRequestHandler):
     @tracked
     def do_GET(self):
         if self.path == "/health":
-            return self.reply(200, {"ok": True})
+            return self.reply(200, {"ok": True, "version": VERSION, "build": BUILD})
         if self.path == "/setup":
             if STATIC_ONLY:
                 return self.reply(404, {"error": "not available: this server uses a fixed token"})
@@ -898,5 +921,5 @@ if __name__ == "__main__":
     srv = Server((args.host, args.port), H)
     threading.Thread(target=idle_watcher, daemon=True).start()
     threading.Thread(target=job_worker, daemon=True).start()
-    print("ready", flush=True)
+    print(f"ready version={VERSION} build={BUILD}" + (f" commit={COMMIT}" if COMMIT else ""), flush=True)
     srv.serve_forever()

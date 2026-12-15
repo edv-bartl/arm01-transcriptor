@@ -19,8 +19,9 @@ network. {{INFRA_LOGS}}</li>
 <li><b>Security log:</b> purely for security (spotting token guessing, floods and other abuse, and revoking the
 affected token), the Service writes one log line per security-relevant event: the time, the kind of event (for example
 token issued, upload accepted, result picked up, request rejected or rate-limited), your IP address and the random token
-identifier. Repeated rejections from the same address are summarised to one line per minute. These lines never contain
-recordings, texts, the token itself, recording or job identifiers, or anything else a client sent. The log is kept for
+identifier. Every URL call is also logged: the method, the path (without query string; identifiers of results are
+replaced by a placeholder) and the status code. Repeated rejections from the same address are summarised to one line per minute. These lines never contain
+recordings, texts, the token itself, recording or job identifiers, request headers, or anything else a client sent. The log is kept for
 {{LOG_RETENTION}}. Legal basis is our legitimate interest in the security of the Service (Art. 6(1)(f) GDPR).</li>
 <li><b>Bot check:</b> when a token is issued, Cloudflare Turnstile is used. Data is sent to Cloudflare in the
 process (see Cloudflare's information). Legal basis is our legitimate interest in protecting against abuse

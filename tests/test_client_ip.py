@@ -49,6 +49,29 @@ class ClientIp(unittest.TestCase):
         self.assertEqual(self.m.limit_key("198.51.100.7"), "198.51.100.7")
 
 
+class RequestLog(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.m = load_service()
+
+    def test_query_string_and_job_ids_are_cut(self):
+        f = self.m.log_path
+        self.assertEqual(f("/jobs/AAAAAAAAAAAAAAAAAAAAAA"), "/jobs/:id")
+        self.assertEqual(f("/setup?token=secret#x"), "/setup")
+        self.assertEqual(f("/jobs"), "/jobs")
+        self.assertEqual(len(f("/" + "a" * 500)), 80)
+
+    def test_path_cannot_break_the_line(self):
+        import contextlib, io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.m.audit("request", "1.2.3.4", method="GET", path="/a b\nev=fake/x", status=200)
+        out = buf.getvalue()
+        self.assertEqual(len(out.splitlines()), 1)           # no new line
+        self.assertEqual(out.count("ev="), 1)                # no smuggled field
+        self.assertIn("path=/a_b_ev_fake/x", out)
+
+
 class AuditLog(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

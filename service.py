@@ -33,7 +33,7 @@ The audio exists in RAM only while the job is queued/running. Results are kept i
 seconds (default 1 h) and never written to disk; a restart forgets everything, which is fine because
 the phone keeps the recording until it has the text.
 
-Run:  ARM01_SECRET=... python3 service.py --model medium --port 8100   (see k8s/ for the cluster setup)
+Run:  ARM01_SECRET=... python3 service.py --model medium --port 8100
 Put it behind a TLS reverse proxy (nginx/caddy); do not expose plain HTTP.
 """
 import argparse, ipaddress, re, base64, functools, hashlib, hmac, json, os, struct, subprocess, sys, threading, time, urllib.parse, urllib.request
@@ -104,13 +104,22 @@ ap.add_argument("--dev-register", action="store_true", help="hand out tokens WIT
 args = ap.parse_args()
 
 # Environment: ARM01_SECRET (>=32 chars, signs tokens), ARM01_TURNSTILE_SECRET, ARM01_TURNSTILE_SITEKEY
+# Single-user mode: ARM01_STATIC_TOKEN=<fixed token> (and no ARM01_SECRET) accepts exactly that token. No Turnstile,
+# no /setup, no /register. For running the service for yourself; put the same token into the arm01 app settings.
 SECRET = os.environ.get("ARM01_SECRET", "").encode()
-if len(SECRET) < 32:
+STATIC_TOKEN = os.environ.get("ARM01_STATIC_TOKEN", "").strip()
+STATIC_ONLY = bool(STATIC_TOKEN) and not SECRET
+if STATIC_TOKEN and not re.fullmatch(r"[A-Za-z0-9._~+/=-]{24,200}", STATIC_TOKEN):
+    raise SystemExit("ARM01_STATIC_TOKEN must be 24-200 characters from A-Z a-z 0-9 . _ ~ + / = - , e.g. "
+                     "python3 -c 'import secrets;print(secrets.token_urlsafe(32))'")
+STATIC_DIGEST = hashlib.sha256(STATIC_TOKEN.encode()).digest() if STATIC_TOKEN else b""
+if not STATIC_ONLY and len(SECRET) < 32:
     raise SystemExit("set ARM01_SECRET to at least 32 random characters, e.g. "
-                     "python3 -c 'import secrets;print(secrets.token_urlsafe(48))'")
+                     "python3 -c 'import secrets;print(secrets.token_urlsafe(48))' "
+                     "(or ARM01_STATIC_TOKEN for a single fixed token)")
 TURNSTILE_SECRET = os.environ.get("ARM01_TURNSTILE_SECRET", "")
 TURNSTILE_SITEKEY = os.environ.get("ARM01_TURNSTILE_SITEKEY", "")
-if not args.dev_register and not (TURNSTILE_SECRET and TURNSTILE_SITEKEY):
+if not STATIC_ONLY and not args.dev_register and not (TURNSTILE_SECRET and TURNSTILE_SITEKEY):
     raise SystemExit("set ARM01_TURNSTILE_SECRET and ARM01_TURNSTILE_SITEKEY (or use --dev-register for tests)")
 
 lock = threading.Lock()
@@ -154,6 +163,10 @@ def revoked_ids():
 def verify_token(header: str):
     """Returns the token id if the bearer token is genuine, unexpired and not revoked, else None."""
     if not header.startswith("Bearer ") or len(header) > 600:
+        return None
+    if STATIC_TOKEN and hmac.compare_digest(hashlib.sha256(header[7:].strip().encode()).digest(), STATIC_DIGEST):
+        return "static"
+    if not SECRET:
         return None
     try:
         p, sig = header[7:].strip().split(".")
@@ -343,11 +356,13 @@ def site_vars() -> dict:
 def render_site() -> dict:
     """path -> finished HTML bytes. Rendered once at start; the page texts live in site/*.html."""
     vars_ = site_vars()
-    nav = "".join(f'<a href="{h}">{t}</a>' for h, t in NAV)
+    nav = "".join(f'<a href="{h}">{t}</a>' for h, t in NAV if not (STATIC_ONLY and h == "/setup"))
     pages = {}
     for path, name in ROUTES.items():
         with open(os.path.join(SITE_DIR, f"{name}.html"), encoding="utf-8") as f:
             body = f.read()
+        if STATIC_ONLY:                                  # no token page on a single-user server
+            body = "".join(l for l in body.splitlines(True) if 'href="/setup"' not in l)
         for k, x in vars_.items():
             body = body.replace("{{" + k + "}}", x)
         page = (PAGE.replace("__TITLE__", TITLES[name]).replace("__NAV__", nav)
@@ -664,6 +679,8 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/health":
             return self.reply(200, {"ok": True})
         if self.path == "/setup":
+            if STATIC_ONLY:
+                return self.reply(404, {"error": "not available: this server uses a fixed token"})
             widget = WIDGET_DEV if args.dev_register else WIDGET_TURNSTILE.replace("__KEY__", TURNSTILE_SITEKEY)
             body = SETUP_PAGE.replace("__WIDGET__", widget).replace("__DAYS__", str(args.token_days)).encode()
             return self.html(200, body, csp=CSP_SETUP, cache="no-store")
@@ -744,6 +761,8 @@ class H(BaseHTTPRequestHandler):
     @tracked
     def do_POST(self):
         if self.path == "/register":
+            if STATIC_ONLY:
+                return self.reply(404, {"error": "not available: this server uses a fixed token"})
             return self.do_register()
         if self.path == "/jobs":
             c = self.intake(True)

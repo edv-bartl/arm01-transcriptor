@@ -4,8 +4,11 @@ import os, sys, types, unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def load_service(*argv):
-    os.environ["ARM01_SECRET"] = "x" * 40
+def load_service(*argv, env=None):
+    os.environ["ARM01_ENV_FILE"] = os.devnull            # never pick up a developer's .env in tests
+    for k in ("ARM01_SECRET", "ARM01_STATIC_TOKEN", "ARM01_TURNSTILE_SECRET", "ARM01_TURNSTILE_SITEKEY"):
+        os.environ.pop(k, None)
+    os.environ.update(env or {"ARM01_SECRET": "x" * 40})
     sys.argv = ["service.py", "--dev-register", *argv]
     path = os.path.join(ROOT, "service.py")
     src = open(path, encoding="utf-8").read()
@@ -44,6 +47,37 @@ class ClientIp(unittest.TestCase):
         self.assertEqual(self.ip("127.0.0.1", **{"CF-Connecting-IP": "2a02:1234:5678:9abc::1"}), "2a02:1234:5678:9abc::1")
         self.assertEqual(self.m.limit_key("2a02:1234:5678:9abc::1"), self.m.limit_key("2a02:1234:5678:9abc:ffff::2"))
         self.assertEqual(self.m.limit_key("198.51.100.7"), "198.51.100.7")
+
+
+class StaticTokenMode(unittest.TestCase):
+    TOKEN = "fixed-token-for-my-own-server-0123456789"
+
+    def test_only_the_fixed_token_is_accepted(self):
+        m = load_service(env={"ARM01_STATIC_TOKEN": self.TOKEN})        # no ARM01_SECRET, no Turnstile keys
+        self.assertTrue(m.STATIC_ONLY)
+        self.assertEqual(m.verify_token("Bearer " + self.TOKEN), "static")
+        for bad in ("", "Bearer ", "Bearer wrong", "Bearer " + self.TOKEN + "x", "Bearer " + self.TOKEN[:-1],
+                    "Basic " + self.TOKEN, self.TOKEN):
+            self.assertIsNone(m.verify_token(bad), bad)
+
+    def test_signed_tokens_do_not_work_without_a_secret(self):
+        pub = load_service(env={"ARM01_SECRET": "x" * 40, "ARM01_TURNSTILE_SECRET": "s", "ARM01_TURNSTILE_SITEKEY": "k"})
+        signed = pub.issue_token()
+        self.assertIsNotNone(pub.verify_token("Bearer " + signed))
+        solo = load_service(env={"ARM01_STATIC_TOKEN": self.TOKEN})
+        self.assertIsNone(solo.verify_token("Bearer " + signed))
+
+    def test_both_modes_together(self):
+        m = load_service(env={"ARM01_SECRET": "y" * 40, "ARM01_STATIC_TOKEN": self.TOKEN,
+                              "ARM01_TURNSTILE_SECRET": "s", "ARM01_TURNSTILE_SITEKEY": "k"})
+        self.assertFalse(m.STATIC_ONLY)
+        self.assertEqual(m.verify_token("Bearer " + self.TOKEN), "static")
+        self.assertIsNotNone(m.verify_token("Bearer " + m.issue_token()))
+
+    def test_weak_or_odd_tokens_are_refused_at_start(self):
+        for bad in ("short", "has space in it and is long enough 1234", "ümlaut-token-that-is-long-enough-1234"):
+            with self.assertRaises(SystemExit):
+                load_service(env={"ARM01_STATIC_TOKEN": bad})
 
 
 if __name__ == "__main__":

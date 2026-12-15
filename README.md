@@ -39,6 +39,22 @@ python3 -m unittest discover -s tests
 All options: `python3 service.py --help`. Settings can also come from `ARM01_*` environment variables
 (`.env` next to `service.py` is read for local runs).
 
+## Run it just for yourself (fixed token)
+
+No Turnstile, no sign-up page, no signing key: set one fixed token and use the same value in the arm01 app settings
+(Token) with your own server URL.
+
+```sh
+export ARM01_STATIC_TOKEN=$(python3 -c 'import secrets;print(secrets.token_urlsafe(32))')   # keep it, it is your password
+python3 service.py --model medium --host 0.0.0.0 --daily-seconds 100000 --ip-per-minute 60 --ip-daily-seconds 100000
+```
+
+- Only `Authorization: Bearer <that token>` is accepted. `/setup` and `/register` answer 404.
+- Setting `ARM01_STATIC_TOKEN` and no `ARM01_SECRET` switches this mode on. With both set, the fixed token works next to the
+  signed tokens from `/setup`.
+- The limits still apply (they are the defaults for a public service): raise them as above for personal use.
+- Serve it over HTTPS (reverse proxy), the token travels in a header.
+
 ## Container
 
 `ghcr.io/edv-bartl/arm01-transcriptor` is built by the GitHub Actions workflow on every push to `main`

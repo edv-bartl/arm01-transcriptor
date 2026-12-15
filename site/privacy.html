@@ -1,0 +1,46 @@
+<!-- DRAFT: have this reviewed legally before publishing. Check hosting/Cloudflare/log statements against the real infrastructure. -->
+<h1>Privacy policy</h1>
+<p>Version: {{DATE}}</p>
+
+<h2>Controller</h2>
+<p>{{OPERATOR}}, {{ADDRESS}}, email: {{EMAIL}}</p>
+
+<h2>What data does the Service process?</h2>
+<ul>
+<li><b>Voice recording (audio):</b> sent by the app and held in memory only while the job waits or is processed.
+Afterwards it is discarded. The audio is never written to disk.</li>
+<li><b>Text (result):</b> kept in memory only until it is picked up, at most {{TTL_MIN}} minutes. A restart of
+the Service deletes everything.</li>
+<li><b>Token:</b> consists of a random identifier, an expiry date and a signature. It contains nothing about you.
+The Service keeps no user database.</li>
+<li><b>IP address:</b> used only for limits (requests per minute, audio per day). For this it is hashed with a
+random key that is regenerated at every start and held in memory only. IPv6 addresses are grouped by their /64
+network. {{INFRA_LOGS}}</li>
+<li><b>Bot check:</b> when a token is issued, Cloudflare Turnstile is used. Data is sent to Cloudflare in the
+process (see Cloudflare's information). Legal basis is our legitimate interest in protecting against abuse
+(Art. 6(1)(f) GDPR).</li>
+</ul>
+<p>The content of recordings and texts is not logged, not analysed and not used to train models. There are no
+cookies and no analytics or advertising services.</p>
+
+<h2>Purpose and legal basis</h2>
+<p>Processing takes place to provide the Service you asked for (Art. 6(1)(b) GDPR) and to run it securely and
+without abuse (Art. 6(1)(f) GDPR).</p>
+
+<h2>Recipients and hosting</h2>
+<p>The Service runs on servers in {{HOSTING}}. Speech recognition happens there with an open model; no third-party
+AI services are involved. Traffic passes through Cloudflare as a front-end service. {{CLOUDFLARE_NOTE}}</p>
+
+<h2>What you configure yourself</h2>
+<p>Destinations such as Index (Pebble app), your Nextcloud or a webhook are contacted from your phone, not by the
+Service. The provider is not responsible for these destinations or for the settings on your phone.</p>
+
+<h2>Retention</h2>
+<p>Audio: only during processing. Text: until pickup, at most {{TTL_MIN}} minutes. Counters for limits: in memory
+until the Service restarts, at most one day.</p>
+
+<h2>Your rights</h2>
+<p>You have the rights of access, rectification, erasure, restriction, data portability and objection. Because the
+Service does not store data permanently and tokens are not linked to people, we often cannot attribute requests to
+a person. Contact: {{EMAIL}}. You also have the right to lodge a complaint with a supervisory authority (Austria:
+<a href="https://www.dsb.gv.at">dsb.gv.at</a>).</p>

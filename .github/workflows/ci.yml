@@ -1,0 +1,67 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write          # only used for pushes to main
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install numpy
+      - run: python -m unittest discover -s tests -v
+
+      - uses: docker/setup-buildx-action@v3
+
+      # Build once and smoke-test the image the way the cluster runs it (non-root, read-only filesystem).
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: arm01-transcriptor:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test
+        run: |
+          docker run -d --name t -p 8100:8100 --read-only --tmpfs /tmp --user 10001 --cap-drop ALL \
+            -e ARM01_SECRET=0123456789012345678901234567890123456789 arm01-transcriptor:test --dev-register
+          for i in $(seq 1 30); do curl -fs localhost:8100/health && break; sleep 1; done
+          curl -fs localhost:8100/health
+          curl -fs localhost:8100/ | grep -q "arm01"
+          curl -fs localhost:8100/setup | grep -q "Get a token"
+          docker logs t
+
+      - uses: docker/login-action@v3
+        if: github.event_name == 'push'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v5
+        if: github.event_name == 'push'
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=sha,format=short,prefix=
+            type=raw,value=latest
+      - uses: docker/build-push-action@v6
+        if: github.event_name == 'push'
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha

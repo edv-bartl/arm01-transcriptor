@@ -1,0 +1,55 @@
+# arm01-transcriptor
+
+Transcription service and website for **arm01**, a Pebble watch app that records voice notes offline and files
+the text later (Index note, Nextcloud, webhook). Independent project, not affiliated with Core Devices.
+
+The service takes a recording as a job, transcribes it with [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
+and keeps the text in memory until the phone picks it up. It is built to be run for other people:
+
+- **Nothing is persisted.** Audio and text live in RAM only (audio while queued, text until pickup or `--result-ttl`).
+  Nothing is written to disk, content is never logged.
+- **Stateless sign-in.** `/setup` (behind Cloudflare Turnstile) issues a signed bearer token; there is no user table.
+- **Limits** per token and per client IP (30 s per clip by default), one transcription at a time, `429` + `Retry-After` when busy.
+- **The model only lives in RAM while it is needed.** A worker process is started on demand and stopped after `--idle-seconds`.
+- **Proxy aware.** Forwarding headers are only believed from `--trusted-proxies`.
+
+## API
+
+```
+POST   /jobs          X-Format: ima-adpcm-244-v1, X-Sample-Rate: 8000|16000, X-Recording-Id: <id>,
+                      [X-Languages: de,en], Authorization: Bearer <token>
+                      body: concatenated 244-byte blocks (int16 predictor, u8 index, u8 0, 240 bytes of 4-bit codes)
+                      -> 202 {"id": "..."}   the same recording id returns the same job
+GET    /jobs/<id>     -> 200 {"state": "queued|running"} | {"state": "done", "text", "language", "seconds"} | {"state": "failed"}
+                      404 = unknown or expired (submit again)
+DELETE /jobs/<id>     -> 200
+POST   /transcribe    same request as /jobs, answers synchronously with the text
+GET    /setup         token page (Turnstile)        GET /  /terms  /privacy  /imprint   website
+```
+
+## Run locally
+
+```sh
+pip install faster-whisper numpy
+cp .env.example .env          # fill in ARM01_SECRET and the Turnstile keys
+python3 service.py --model small          # add --dev-register to skip Turnstile (tests only, never in production)
+python3 -m unittest discover -s tests
+```
+
+All options: `python3 service.py --help`. Settings can also come from `ARM01_*` environment variables
+(`.env` next to `service.py` is read for local runs).
+
+## Container
+
+`ghcr.io/edv-bartl/arm01-transcriptor` is built by the GitHub Actions workflow on every push to `main`
+(tags: short commit sha and `latest`). The image runs as a non-root user on a read-only filesystem; the model cache
+is `/cache` (mount a volume, the model is downloaded from Hugging Face on first use).
+
+## Website texts
+
+`site/*.html` contain **drafts** of terms, privacy policy and imprint with placeholders (`{{OPERATOR}}`, ...), filled from
+`ARM01_SITE_*` variables. They are not legal advice: have them reviewed before you run a public instance.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The speech models you download have their own licenses.

@@ -16,11 +16,17 @@ The Service keeps no user database.</li>
 <li><b>IP address:</b> used only for limits (requests per minute, audio per day). For this it is hashed with a
 random key that is regenerated at every start and held in memory only. IPv6 addresses are grouped by their /64
 network. {{INFRA_LOGS}}</li>
+<li><b>Security log:</b> purely for security (spotting token guessing, floods and other abuse, and revoking the
+affected token), the Service writes one log line per security-relevant event: the time, the kind of event (for example
+token issued, upload accepted, result picked up, request rejected or rate-limited), your IP address and the random token
+identifier. Repeated rejections from the same address are summarised to one line per minute. These lines never contain
+recordings, texts, the token itself, recording or job identifiers, or anything else a client sent. The log is kept for
+{{LOG_RETENTION}}. Legal basis is our legitimate interest in the security of the Service (Art. 6(1)(f) GDPR).</li>
 <li><b>Bot check:</b> when a token is issued, Cloudflare Turnstile is used. Data is sent to Cloudflare in the
 process (see Cloudflare's information). Legal basis is our legitimate interest in protecting against abuse
 (Art. 6(1)(f) GDPR).</li>
 </ul>
-<p>The content of recordings and texts is not logged, not analysed and not used to train models. There are no
+<p>The content of recordings and texts is never logged, not analysed and not used to train models. There are no
 cookies and no analytics or advertising services.</p>
 
 <h2>Purpose and legal basis</h2>

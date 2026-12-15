@@ -100,6 +100,8 @@ ap.add_argument("--idle-seconds", type=int, default=300,
                 help="after this long without any request the worker process (and with it the model) is stopped; 0 = never")
 ap.add_argument("--vad", action="store_true",
                 help="enable Whisper's silence filter (off by default: it discarded quiet watch recordings entirely)")
+ap.add_argument("--no-audit-log", action="store_true",
+                help="turn the security log off (by default one line per security-relevant event is printed, see audit())")
 ap.add_argument("--dev-register", action="store_true", help="hand out tokens WITHOUT Turnstile (testing only)")
 args = ap.parse_args()
 
@@ -125,6 +127,42 @@ if not STATIC_ONLY and not args.dev_register and not (TURNSTILE_SECRET and TURNS
 lock = threading.Lock()
 model_gate = threading.Semaphore(1)         # one transcription at a time
 usage = defaultdict(lambda: {"day": 0, "seconds": 0.0, "stamps": []})
+
+
+# ---------------------------------------------------------------- audit log --
+# Security log, stdout only: WHAT happened and from WHICH address, nothing else. Purpose: spotting abuse (token guessing,
+# floods, probing) and tracing it to a token id so that it can be revoked. Never logged: recording or text content,
+# the token itself, recording/job ids, request headers or paths a client chose. Every value is a fixed word or a number
+# or a validated IP / token id, so a client cannot inject anything into a line.
+_audit_seen = {}                         # (event, ip) -> [last time, suppressed count]
+_SAFE = re.compile(r"[^A-Za-z0-9._:-]")
+
+
+def audit(event: str, ip: str = "", tid: str = "", throttle: bool = False, **fields):
+    if args.no_audit_log:
+        return
+    now = time.time()
+    suppressed = 0
+    if throttle:                         # denials can be flooded: one line per (event, address) per minute + a count
+        with lock:
+            seen = _audit_seen.get((event, ip))
+            if seen and now - seen[0] < 60:
+                seen[1] += 1
+                return
+            suppressed = seen[1] if seen else 0
+            _audit_seen[(event, ip)] = [now, 0]
+            if len(_audit_seen) > 5000:
+                for k in [k for k, v in _audit_seen.items() if now - v[0] >= 60]:
+                    del _audit_seen[k]
+    parts = ["ts=" + time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "ev=" + _SAFE.sub("_", event)]
+    if ip:
+        parts.append("ip=" + _SAFE.sub("_", ip))
+    if tid:
+        parts.append("tid=" + _SAFE.sub("_", tid))
+    parts += [k + "=" + _SAFE.sub("_", str(v)) for k, v in fields.items()]
+    if suppressed:
+        parts.append(f"suppressed={suppressed}")
+    print(" ".join(parts), flush=True)
 
 
 # ------------------------------------------------------------------ tokens --
@@ -346,7 +384,7 @@ def site_vars() -> dict:
     todo = "[please fill in]"
     v = {"OPERATOR": env("OPERATOR", todo), "ADDRESS": env("ADDRESS", todo), "EMAIL": env("EMAIL", todo),
          "HOSTING": env("HOSTING", todo), "LEGAL_EXTRA": env("LEGAL_EXTRA", ""),
-         "INFRA_LOGS": env("INFRA_LOGS", ""), "CLOUDFLARE_NOTE": env("CLOUDFLARE_NOTE", ""),
+         "INFRA_LOGS": env("INFRA_LOGS", ""), "LOG_RETENTION": env("LOG_RETENTION", todo), "CLOUDFLARE_NOTE": env("CLOUDFLARE_NOTE", ""),
          "DATE": env("DATE", time.strftime("%d %B %Y")),
          "MAX_SECONDS": str(args.max_seconds), "DAILY_MIN": str(args.daily_seconds // 60),
          "IP_DAILY_MIN": str(args.ip_daily_seconds // 60), "TTL_MIN": str(args.result_ttl // 60)}
@@ -598,6 +636,7 @@ def job_worker():
             ip_refund(j["ip"], j["seconds"])
             j["error"], j["state"] = "internal", "failed"
         finally:
+            audit("job_finished", j["ip"], j["uid"], state=j["state"], seconds=round(j["seconds"], 1))
             j["audio"] = None                     # the recording is gone as soon as it is processed
             j["ip"] = ""
             j["done_at"] = time.time()
@@ -693,68 +732,84 @@ class H(BaseHTTPRequestHandler):
             if j is None:
                 return
             if j["state"] == "done":
+                audit("pickup", self.client_ip(), j["uid"], state="done")
                 return self.reply(200, {"state": "done", "text": j["text"], "language": j["language"],
                                         "seconds": round(j["seconds"], 1)})
             if j["state"] == "failed":
+                audit("pickup", self.client_ip(), j["uid"], state="failed")
                 return self.reply(200, {"state": "failed", "error": j["error"]})
             return self.reply(200, {"state": j["state"]})
         self.reply(404)
 
     def do_register(self):
+        ip = self.client_ip()
         try:
             n = int(self.headers.get("Content-Length", "0"))
             if n <= 0 or n > 4096:
+                audit("register_denied", ip, reason="body", throttle=True)
                 return self.reply(400, {"error": "body"})
             resp = json.loads(self.rfile.read(n)).get("response", "")
         except Exception:
+            audit("register_denied", ip, reason="body", throttle=True)
             return self.reply(400, {"error": "body"})
-        if not register_allowed(self.client_ip()):
+        if not register_allowed(ip):
+            audit("register_denied", ip, reason="too_many", throttle=True)
             return self.reply(429, {"error": "too many registrations"}, 3600)
-        if not turnstile_ok(str(resp), self.client_ip()):
+        if not turnstile_ok(str(resp), ip):
+            audit("register_denied", ip, reason="turnstile", throttle=True)
             return self.reply(403, {"error": "verification failed"})
+        audit("register_ok", ip)
         self.reply(200, {"token": issue_token()})
+
+    def deny(self, code, message, ip, uid="", event="rejected", retry=None, **fields):
+        audit(event, ip, uid, throttle=True, **fields)
+        return self.reply(code, {"error": message}, retry)
 
     def intake(self, jobs_api):
         """Everything both upload endpoints share. Returns a dict, or None after having replied."""
         ip = self.client_ip()
         limited = ip_check(ip)                       # first: also throttles token guessing
         if limited:
-            return self.reply(limited[0], {"error": limited[1]}, limited[2])
+            return self.deny(limited[0], limited[1], ip, event="rate_limited", retry=limited[2], scope="ip")
         uid = verify_token(self.headers.get("Authorization", ""))
         if not uid:
-            return self.reply(401, {"error": "token"})
+            return self.deny(401, "token", ip, event="auth_failed", where="upload")
         if self.headers.get("X-Format") != "ima-adpcm-244-v1":
-            return self.reply(400, {"error": "format"})
+            return self.deny(400, "format", ip, uid, reason="format")
         try:
             rate = int(self.headers.get("X-Sample-Rate", "8000"))
             n = int(self.headers.get("Content-Length", "0"))
         except ValueError:
-            return self.reply(400, {"error": "header"})
+            return self.deny(400, "header", ip, uid, reason="header")
         if rate not in (8000, 16000) or n <= 0 or n % BLOCK_SIZE:
-            return self.reply(400, {"error": "body"})
+            return self.deny(400, "body", ip, uid, reason="body")
         seconds = n // BLOCK_SIZE * BLOCK_SAMPLES / rate
         if seconds > args.max_seconds:
-            return self.reply(413, {"error": "too long"})
+            return self.deny(413, "too long", ip, uid, reason="too_long")
         languages = (self.headers.get("X-Languages") or "").strip().lower()
         if languages and not LANGS_RE.match(languages):
-            return self.reply(400, {"error": "X-Languages"})
+            return self.deny(400, "X-Languages", ip, uid, reason="languages")
         rid = self.headers.get("X-Recording-Id", "")
         if jobs_api and not RID_RE.match(rid):
-            return self.reply(400, {"error": "X-Recording-Id"})
+            return self.deny(400, "X-Recording-Id", ip, uid, reason="recording_id")
         body = self.rfile.read(n)
         if jobs_api:                                 # the same recording again: hand out the job we have
+            existing = None
             with job_cv:
                 sweep_jobs()
                 jid = job_keys.get((uid, rid))
                 if jid and jid in jobs:
-                    return self.reply(202, {"id": jid, "state": jobs[jid]["state"]})
+                    existing = (jid, jobs[jid]["state"])
+            if existing:                             # outside job_cv: audit() takes another lock
+                audit("job_repeat", ip, uid, throttle=True)
+                return self.reply(202, {"id": existing[0], "state": existing[1]})
         limited = check_limits(uid, seconds)
         if limited:
-            return self.reply(limited[0], {"error": limited[1]}, limited[2])
+            return self.deny(limited[0], limited[1], ip, uid, event="rate_limited", retry=limited[2], scope="token")
         limited = ip_check_seconds(ip, seconds)
         if limited:
             refund(uid, seconds)
-            return self.reply(limited[0], {"error": limited[1]}, limited[2])
+            return self.deny(limited[0], limited[1], ip, uid, event="rate_limited", retry=limited[2], scope="ip_daily")
         return {"uid": uid, "ip": ip, "rate": rate, "seconds": seconds, "languages": languages,
                 "rid": rid, "body": body}
 
@@ -772,7 +827,8 @@ class H(BaseHTTPRequestHandler):
             if err:
                 refund(c["uid"], c["seconds"])
                 ip_refund(c["ip"], c["seconds"])
-                return self.reply(err[0], {"error": err[1]}, err[2])
+                return self.deny(err[0], err[1], c["ip"], c["uid"], event="rate_limited", retry=err[2], scope="queue")
+            audit("job_accepted", c["ip"], c["uid"], seconds=round(c["seconds"], 1))
             return self.reply(202, {"id": jid, "state": "queued"})
         if self.path != "/transcribe":
             return self.reply(404)
@@ -793,23 +849,26 @@ class H(BaseHTTPRequestHandler):
             return self.reply(500, {"error": "internal"})
         finally:
             model_gate.release()
+        audit("transcribed", ip, uid, seconds=round(seconds, 1))
         self.reply(200, {"text": text, "language": language, "seconds": round(seconds, 1)})
 
     def job_for_request(self):
         """Auth + lookup for GET/DELETE /jobs/<id>. Returns the job or None after having replied."""
-        limited = ip_check(self.client_ip(), args.ip_poll_per_minute, "p")
+        ip = self.client_ip()
+        limited = ip_check(ip, args.ip_poll_per_minute, "p")
         if limited:
-            return self.reply(limited[0], {"error": limited[1]}, limited[2])
+            return self.deny(limited[0], limited[1], ip, event="rate_limited", retry=limited[2], scope="poll")
         uid = verify_token(self.headers.get("Authorization", ""))
         if not uid:
-            return self.reply(401, {"error": "token"})
+            return self.deny(401, "token", ip, event="auth_failed", where="job")
         jid = self.path[len("/jobs/"):]
         with job_cv:
             sweep_jobs()                              # expired results are gone, whatever else happens
             j = jobs.get(jid) if JID_RE.match(jid) else None
-            if j is None or j["uid"] != uid:
-                return self.reply(404, {"error": "unknown"})
-            return dict(j, audio=None)
+            found = dict(j, audio=None) if j is not None and j["uid"] == uid else None
+        if found is None:                             # outside job_cv: audit() takes another lock
+            return self.deny(404, "unknown", ip, uid, event="unknown_job")
+        return found
 
     @tracked
     def do_DELETE(self):
@@ -823,6 +882,7 @@ class H(BaseHTTPRequestHandler):
                 drop_job(j["id"])
             elif j["state"] in ("done", "failed"):
                 drop_job(j["id"])
+        audit("job_deleted", self.client_ip(), j["uid"])
         self.reply(200, {"ok": True})
 
 

@@ -43,7 +43,8 @@ DELETE /jobs/&lt;id&gt;     -&gt;       200</pre>
 <li>At most {{MAX_SECONDS}} seconds per recording. {{DAILY_MIN}} minutes of audio per token per day, {{IP_DAILY_MIN}}
 minutes per IP address.</li>
 <li>Audio is held in memory only while it is being processed. The text is kept for pickup for at most {{TTL_MIN}}
-minutes. Nothing is written to disk and content is not logged.</li>
+minutes. Recordings and texts are never written to disk and never logged. For security the server keeps a log of
+events (time, kind of event, IP address, random token id), see the privacy policy.</li>
 <li>Details: <a href="/privacy">Privacy policy</a> and <a href="/terms">Terms of use</a>.</li>
 </ul>
 <p>The service is free of charge and provided without warranty. Automatic recognition can make mistakes.</p>

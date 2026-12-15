@@ -49,6 +49,47 @@ class ClientIp(unittest.TestCase):
         self.assertEqual(self.m.limit_key("198.51.100.7"), "198.51.100.7")
 
 
+class AuditLog(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.m = load_service()
+
+    def lines(self, fn):
+        import contextlib, io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            fn()
+        return buf.getvalue().splitlines()
+
+    def test_line_has_only_the_fixed_fields(self):
+        out = self.lines(lambda: self.m.audit("job_accepted", "203.0.113.9", "abcDEF123", seconds=8.2))
+        self.assertEqual(len(out), 1)
+        self.assertRegex(out[0], r"^ts=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ ev=job_accepted ip=203\.0\.113\.9 tid=abcDEF123 seconds=8\.2$")
+
+    def test_values_cannot_inject_lines_or_fields(self):
+        out = self.lines(lambda: self.m.audit("ev x\nev=fake", "1.2.3.4 ev=evil\n", "t\r\nid", why="a b\nc=d"))
+        self.assertEqual(len(out), 1)                       # one line, no matter what the values contain
+        self.assertNotIn("\n", out[0])
+        self.assertEqual(len(out[0].split(" ")), 5)         # ts, ev, ip, tid, why: nothing a client sent became a field
+        self.assertEqual(out[0].count("ev="), 1)
+
+    def test_denials_are_throttled_per_event_and_address_with_a_count(self):
+        m = self.m
+        m._audit_seen.clear()
+        first = self.lines(lambda: m.audit("auth_failed", "198.51.100.7", throttle=True, where="job"))
+        again = self.lines(lambda: [m.audit("auth_failed", "198.51.100.7", throttle=True, where="job") for _ in range(5)])
+        other = self.lines(lambda: m.audit("auth_failed", "198.51.100.8", throttle=True, where="job"))
+        self.assertEqual((len(first), len(again), len(other)), (1, 0, 1))
+        m._audit_seen[("auth_failed", "198.51.100.7")][0] -= 61          # a minute later: line again, with the count
+        later = self.lines(lambda: m.audit("auth_failed", "198.51.100.7", throttle=True, where="job"))
+        self.assertEqual(len(later), 1)
+        self.assertTrue(later[0].endswith("suppressed=5"), later[0])
+
+    def test_can_be_turned_off(self):
+        m = load_service("--no-audit-log")
+        self.assertEqual(self.lines(lambda: m.audit("register_ok", "1.2.3.4")), [])
+
+
 class StaticTokenMode(unittest.TestCase):
     TOKEN = "fixed-token-for-my-own-server-0123456789"
 

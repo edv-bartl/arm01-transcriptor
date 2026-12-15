@@ -339,23 +339,26 @@ __WIDGET__
 <p><small>By getting a token you accept the <a href="/terms">terms of use</a> and acknowledge the
 <a href="/privacy">privacy policy</a>.</small></p>
 <script>
+let asked=false;      // one token per page view: Turnstile calls back again whenever it refreshes its own token
 async function done(resp){
+  if(asked) return;
+  asked=true;
   const m=document.getElementById('msg'); m.textContent='…';
   try{
     const r=await fetch('/register',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({response:resp})});
     const j=await r.json();
-    if(!r.ok||!j.token){m.textContent='Failed: '+(j.error||r.status);return;}
+    if(!r.ok||!j.token){m.textContent='Failed: '+(j.error||r.status)+' (reload the page to try again)';return;}
     m.textContent='';
     document.getElementById('tok').value=j.token;
     document.getElementById('out').hidden=false;
-  }catch(e){m.textContent='Network error';}
+  }catch(e){m.textContent='Network error (reload the page to try again)';asked=false;}
 }
 function copyTok(){const t=document.getElementById('tok');t.select();document.execCommand('copy');}
 </script></body></html>"""
 
 WIDGET_TURNSTILE = ('<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>'
-                    '<div class="cf-turnstile" data-sitekey="__KEY__" data-callback="done"></div>')
+                    '<div class="cf-turnstile" data-sitekey="__KEY__" data-callback="done" data-refresh-expired="manual"></div>')
 WIDGET_DEV = '<button onclick="done(\'dev\')">Get a token (test only)</button>'
 
 

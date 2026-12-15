@@ -35,13 +35,15 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Smoke test
         run: |
-          docker run -d --name t -p 8100:8100 --read-only --tmpfs /tmp --user 10001 --cap-drop ALL \
+          docker run -d --name arm01-smoke -p 127.0.0.1:8100:8100 --read-only --tmpfs /tmp --user 10001 --cap-drop ALL \
             -e ARM01_SECRET=0123456789012345678901234567890123456789 arm01-transcriptor:test --dev-register
-          for i in $(seq 1 30); do curl -fs localhost:8100/health && break; sleep 1; done
-          curl -fs localhost:8100/health
-          curl -fs localhost:8100/ | grep -q "arm01"
-          curl -fs localhost:8100/setup | grep -q "Get a token"
-          docker logs t
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8100/health -o /dev/null && break; sleep 1; done
+          curl -fsS http://127.0.0.1:8100/health
+          curl -fsS http://127.0.0.1:8100/ -o index.html && grep -q "arm01" index.html
+          curl -fsS http://127.0.0.1:8100/setup -o setup.html && grep -q "Get a token" setup.html
+      - name: Container log
+        if: always()
+        run: docker logs arm01-smoke || true
 
       - uses: docker/login-action@v3
         if: github.event_name == 'push'

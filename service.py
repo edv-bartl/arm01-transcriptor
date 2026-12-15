@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""arm01 transcription service.
+"""wrist01 transcription service.
 
 Receives a recording from the watch app (via the phone's PebbleKit JS), transcribes it with
 faster-whisper and returns the text. It is built to be run for other people, so:
@@ -33,7 +33,7 @@ The audio exists in RAM only while the job is queued/running. Results are kept i
 seconds (default 1 h) and never written to disk; a restart forgets everything, which is fine because
 the phone keeps the recording until it has the text.
 
-Run:  ARM01_SECRET=... python3 service.py --model medium --port 8100
+Run:  WRIST01_SECRET=... python3 service.py --model medium --port 8100
 Put it behind a TLS reverse proxy (nginx/caddy); do not expose plain HTTP.
 """
 import argparse, ipaddress, re, base64, functools, hashlib, hmac, json, os, struct, subprocess, sys, threading, time, urllib.parse, urllib.request
@@ -44,10 +44,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
 
 def load_env_file():
-    """Local convenience: KEY=VALUE lines from $ARM01_ENV_FILE or .env next to this file, never overriding real variables."""
+    """Local convenience: KEY=VALUE lines from $WRIST01_ENV_FILE or .env next to this file, never overriding real variables."""
     here = os.path.dirname(os.path.abspath(__file__))
     lines = []
-    for path in [os.environ.get("ARM01_ENV_FILE")] if os.environ.get("ARM01_ENV_FILE") else [os.path.join(here, ".env")]:
+    for path in [os.environ.get("WRIST01_ENV_FILE")] if os.environ.get("WRIST01_ENV_FILE") else [os.path.join(here, ".env")]:
         try:
             lines = open(path, encoding="utf-8").read().splitlines()
         except OSError:
@@ -88,13 +88,13 @@ ap.add_argument("--result-ttl", type=int, default=3600, help="seconds a finished
 ap.add_argument("--queue-wait", type=int, default=20, help="seconds a request may wait for the model")
 ap.add_argument("--token-days", type=int, default=365, help="token lifetime")
 ap.add_argument("--register-per-day", type=int, default=5, help="new tokens per client IP per day")
-ap.add_argument("--trusted-proxies", default=os.environ.get("ARM01_TRUSTED_PROXIES", ""),
+ap.add_argument("--trusted-proxies", default=os.environ.get("WRIST01_TRUSTED_PROXIES", ""),
                 help="comma separated CIDRs of reverse proxies (ingress, Cloudflare tunnel, ...) whose forwarding "
                      "headers are believed. Empty = headers are ignored and the TCP peer is the client. "
-                     "Env: ARM01_TRUSTED_PROXIES")
-ap.add_argument("--ip-headers", default=os.environ.get("ARM01_IP_HEADERS", "CF-Connecting-IP,X-Forwarded-For"),
+                     "Env: WRIST01_TRUSTED_PROXIES")
+ap.add_argument("--ip-headers", default=os.environ.get("WRIST01_IP_HEADERS", "CF-Connecting-IP,X-Forwarded-For"),
                 help="headers to read the client IP from, in order (only when the peer is a trusted proxy). "
-                     "Env: ARM01_IP_HEADERS")
+                     "Env: WRIST01_IP_HEADERS")
 ap.add_argument("--revoked-file", default="", help="file with one revoked token id per line")
 ap.add_argument("--idle-seconds", type=int, default=300,
                 help="after this long without any request the worker process (and with it the model) is stopped; 0 = never")
@@ -105,24 +105,24 @@ ap.add_argument("--no-audit-log", action="store_true",
 ap.add_argument("--dev-register", action="store_true", help="hand out tokens WITHOUT Turnstile (testing only)")
 args = ap.parse_args()
 
-# Environment: ARM01_SECRET (>=32 chars, signs tokens), ARM01_TURNSTILE_SECRET, ARM01_TURNSTILE_SITEKEY
-# Single-user mode: ARM01_STATIC_TOKEN=<fixed token> (and no ARM01_SECRET) accepts exactly that token. No Turnstile,
-# no /setup, no /register. For running the service for yourself; put the same token into the arm01 app settings.
-SECRET = os.environ.get("ARM01_SECRET", "").encode()
-STATIC_TOKEN = os.environ.get("ARM01_STATIC_TOKEN", "").strip()
+# Environment: WRIST01_SECRET (>=32 chars, signs tokens), WRIST01_TURNSTILE_SECRET, WRIST01_TURNSTILE_SITEKEY
+# Single-user mode: WRIST01_STATIC_TOKEN=<fixed token> (and no WRIST01_SECRET) accepts exactly that token. No Turnstile,
+# no /setup, no /register. For running the service for yourself; put the same token into the wrist01 app settings.
+SECRET = os.environ.get("WRIST01_SECRET", "").encode()
+STATIC_TOKEN = os.environ.get("WRIST01_STATIC_TOKEN", "").strip()
 STATIC_ONLY = bool(STATIC_TOKEN) and not SECRET
 if STATIC_TOKEN and not re.fullmatch(r"[A-Za-z0-9._~+/=-]{24,200}", STATIC_TOKEN):
-    raise SystemExit("ARM01_STATIC_TOKEN must be 24-200 characters from A-Z a-z 0-9 . _ ~ + / = - , e.g. "
+    raise SystemExit("WRIST01_STATIC_TOKEN must be 24-200 characters from A-Z a-z 0-9 . _ ~ + / = - , e.g. "
                      "python3 -c 'import secrets;print(secrets.token_urlsafe(32))'")
 STATIC_DIGEST = hashlib.sha256(STATIC_TOKEN.encode()).digest() if STATIC_TOKEN else b""
 if not STATIC_ONLY and len(SECRET) < 32:
-    raise SystemExit("set ARM01_SECRET to at least 32 random characters, e.g. "
+    raise SystemExit("set WRIST01_SECRET to at least 32 random characters, e.g. "
                      "python3 -c 'import secrets;print(secrets.token_urlsafe(48))' "
-                     "(or ARM01_STATIC_TOKEN for a single fixed token)")
-TURNSTILE_SECRET = os.environ.get("ARM01_TURNSTILE_SECRET", "")
-TURNSTILE_SITEKEY = os.environ.get("ARM01_TURNSTILE_SITEKEY", "")
+                     "(or WRIST01_STATIC_TOKEN for a single fixed token)")
+TURNSTILE_SECRET = os.environ.get("WRIST01_TURNSTILE_SECRET", "")
+TURNSTILE_SITEKEY = os.environ.get("WRIST01_TURNSTILE_SITEKEY", "")
 if not STATIC_ONLY and not args.dev_register and not (TURNSTILE_SECRET and TURNSTILE_SITEKEY):
-    raise SystemExit("set ARM01_TURNSTILE_SECRET and ARM01_TURNSTILE_SITEKEY (or use --dev-register for tests)")
+    raise SystemExit("set WRIST01_TURNSTILE_SECRET and WRIST01_TURNSTILE_SITEKEY (or use --dev-register for tests)")
 
 lock = threading.Lock()
 model_gate = threading.Semaphore(1)         # one transcription at a time
@@ -137,8 +137,8 @@ usage = defaultdict(lambda: {"day": 0, "seconds": 0.0, "stamps": []})
 _audit_seen = {}                         # (event, ip) -> [last time, suppressed count]
 VERSION = "0.1.0"
 # Set by the image build (CI run number and commit); "dev" when run from a checkout.
-BUILD = re.sub(r"[^A-Za-z0-9._-]", "", os.environ.get("ARM01_BUILD", "dev"))[:12] or "dev"
-COMMIT = re.sub(r"[^A-Za-z0-9]", "", os.environ.get("ARM01_COMMIT", ""))[:7]
+BUILD = re.sub(r"[^A-Za-z0-9._-]", "", os.environ.get("WRIST01_BUILD", "dev"))[:12] or "dev"
+COMMIT = re.sub(r"[^A-Za-z0-9]", "", os.environ.get("WRIST01_COMMIT", ""))[:7]
 VERSION_TEXT = f"v{VERSION} build {BUILD}" + (f" ({COMMIT})" if COMMIT else "")
 _SAFE = re.compile(r"[^A-Za-z0-9._:-]")
 _SAFE_PATH = re.compile(r"[^A-Za-z0-9._:/-]")      # a logged URL path may also contain slashes
@@ -235,7 +235,7 @@ def verify_token(header: str):
         return None
 
 
-TURNSTILE_HOSTNAMES = [h.strip().lower() for h in os.environ.get("ARM01_TURNSTILE_HOSTNAMES", "").split(",") if h.strip()]
+TURNSTILE_HOSTNAMES = [h.strip().lower() for h in os.environ.get("WRIST01_TURNSTILE_HOSTNAMES", "").split(",") if h.strip()]
 
 
 def turnstile_ok(response: str, ip: str = "") -> bool:
@@ -256,7 +256,7 @@ def turnstile_ok(response: str, ip: str = "") -> bool:
         return False
     if not result.get("success"):
         return False
-    # Optional: the widget must have been solved on one of our own hostnames (ARM01_TURNSTILE_HOSTNAMES).
+    # Optional: the widget must have been solved on one of our own hostnames (WRIST01_TURNSTILE_HOSTNAMES).
     return not TURNSTILE_HOSTNAMES or str(result.get("hostname", "")).lower() in TURNSTILE_HOSTNAMES
 
 
@@ -335,18 +335,18 @@ def register_allowed(ip: str) -> bool:
 
 
 SETUP_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>arm01 – Get a token</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>wrist01 – Get a token</title>
 <style>body{font-family:system-ui,sans-serif;max-width:34rem;margin:2rem auto;padding:0 1rem;line-height:1.5}
 button{font-size:1.1rem;padding:.6rem 1.1rem}textarea{width:100%;box-sizing:border-box;font:0.85rem monospace;height:7rem}
 #msg{margin:1rem 0;font-weight:600}small{color:#555}</style></head><body>
-<p><a href="/">arm01</a></p>
+<p><a href="/">wrist01</a></p>
 <h1>Get a token</h1>
-<p>You use the token to access the transcription service from the arm01 app. Confirm that you are not a robot.
+<p>You use the token to access the transcription service from the wrist01 app. Confirm that you are not a robot.
 No account is created.</p>
 __WIDGET__
 <p id="msg"></p>
 <div id="out" hidden>
-<p>Copy the token into the arm01 settings (Pebble app → arm01 → settings → Token).</p>
+<p>Copy the token into the wrist01 settings (Pebble app → wrist01 → settings → Token).</p>
 <textarea id="tok" readonly></textarea>
 <p><button onclick="copyTok()">Copy</button></p>
 <p><small>The token is valid for __DAYS__ days. Keep it like a password.</small></p>
@@ -384,8 +384,8 @@ CSP_SETUP = ("default-src 'none'; script-src 'unsafe-inline' https://challenges.
              "frame-src https://challenges.cloudflare.com; style-src 'unsafe-inline'; connect-src 'self'; "
              "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 ROUTES = {"/": "index", "/terms": "terms", "/privacy": "privacy", "/imprint": "imprint"}
-TITLES = {"index": "arm01 – voice notes from your wrist", "terms": "arm01 – Terms of use",
-          "privacy": "arm01 – Privacy policy", "imprint": "arm01 – Imprint"}
+TITLES = {"index": "wrist01 – voice notes from your wrist", "terms": "wrist01 – Terms of use",
+          "privacy": "wrist01 – Privacy policy", "imprint": "wrist01 – Imprint"}
 NAV = [("/", "Home"), ("/setup", "Get a token"), ("/terms", "Terms"), ("/privacy", "Privacy"), ("/imprint", "Imprint")]
 PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>__TITLE__</title>
@@ -394,11 +394,11 @@ nav{padding:1rem 0;border-bottom:1px solid #ddd;display:flex;flex-wrap:wrap;gap:
 .lead{font-size:1.2rem;color:#444}pre{background:#f4f4f4;padding:.8rem;overflow-x:auto;font-size:.8rem}
 h2{margin-top:2rem}footer{margin-top:3rem;color:#666;font-size:.85rem}</style></head><body>
 <nav>__NAV__</nav><main>__BODY__</main>
-<footer>arm01 – __FOOT__<br><small>__VERSION__</small></footer></body></html>"""
+<footer>wrist01 – __FOOT__<br><small>__VERSION__</small></footer></body></html>"""
 
 
 def site_vars() -> dict:
-    env = lambda k, d: os.environ.get("ARM01_SITE_" + k) or d      # empty counts as unset
+    env = lambda k, d: os.environ.get("WRIST01_SITE_" + k) or d      # empty counts as unset
     todo = "[please fill in]"
     v = {"OPERATOR": env("OPERATOR", todo), "ADDRESS": env("ADDRESS", todo), "EMAIL": env("EMAIL", todo),
          "HOSTING": env("HOSTING", todo), "LEGAL_EXTRA": env("LEGAL_EXTRA", ""),
@@ -541,7 +541,7 @@ def start_worker():
     print(f"starting worker (model {args.model}) ...", flush=True)
     t = time.time()
     # the worker never sees our secrets
-    env = {k: v for k, v in os.environ.items() if not k.startswith("ARM01_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("WRIST01_")}
     proc = subprocess.Popen([sys.executable, "-I", WORKER, args.model, str(args.threads), "1" if args.vad else "0"],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
     if proc.stdout.readline() != b"R\n":
@@ -701,7 +701,7 @@ SITE_PAGES = {}
 
 
 class H(BaseHTTPRequestHandler):
-    server_version = "arm01"
+    server_version = "wrist01"
 
     def log_message(self, *a):          # the stdlib's own format would contain the raw request line
         pass
